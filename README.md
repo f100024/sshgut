@@ -46,6 +46,19 @@ configs:
           path:
           password: 
 ```
+
+The configuration is checked at startup, and sshgut refuses to start if it finds:
+- unknown keys (for example a misspelled `pasword`);
+- an empty or unsupported `ssh.auth.method` or `ssh.forward_type`;
+- an empty `name`, a `name` with commas or leading/trailing spaces, a `name` used by more than one tunnel, or an empty `ssh.host` or `ssh.user`;
+- a `local.port`, `remote.port` or `ssh.port` outside 1-65535;
+- `key` or `key-encrypted` without `ssh.auth.key.path`;
+- a key that can not be parsed, or a wrong key passphrase (a key file that can not be read yet only gives a warning).
+
+Because unknown keys are rejected, YAML anchors must be defined inside `configs` (for example `ssh: &ssh ...` in the first tunnel and `ssh: *ssh` in the others), not under an extra top-level key.
+
+Passwords and key passphrases left empty are asked for only for the tunnels that will be started. A mistyped key passphrase is asked again, up to 3 times.
+
 ## How to use
 ```
 ./sshgut --help
@@ -55,10 +68,14 @@ Flags:
   --[no-]help               Show context-sensitive help (also try --help-long and --help-man).
   --[no-]debug              Add debug logs
   --config=config.yaml      Path to the configuration file
-  --[no-]config-show        Show configuration file
+  --[no-]config-show        Show configuration file (passwords are redacted)
   --[no-]config-show-names  Show names from configuration file
   --run-custom-names=RUN-CUSTOM-NAMES  
-                            Establish connection to custom names from config. Delimiter:','
+                            Establish connection to custom names from config.
+                            Delimiter:','
+  --metrics-addr=""         Address for Prometheus metrics endpoint (e.g. :9090,
+                            which listens on 127.0.0.1:9090; use 0.0.0.0:9090
+                            for all interfaces). Disabled if empty.
   --[no-]version            Show application version.
 
 ```
@@ -71,6 +88,10 @@ To enable the Prometheus metrics endpoint, use the `--metrics-addr` flag:
 ```
 
 Metrics are available at `http://localhost:9090/metrics`.
+
+An address without a host, such as `:9090`, listens on `127.0.0.1` only. To expose the endpoint on all interfaces, give the host explicitly (`--metrics-addr=0.0.0.0:9090`); the endpoint has no authentication, so sshgut logs a warning when it is reachable from the network.
+
+If a tunnel fails, sshgut restarts it after a pause that doubles with every failure, from 1 second up to 1 minute. When the SSH server rejects the credentials or the key can not be read, the pause goes from 1 minute up to 5 minutes, to stay below typical fail2ban and account lockout limits. The pause goes back to 1 second once the tunnel has connected successfully (for `forward_type: remote`, once it has stayed connected for 30 seconds).
 
 | Metric | Type | Description |
 |--------|------|-------------|
@@ -99,7 +120,7 @@ version: '2'
 services:
   sshgut:
     image: f100024/sshgut:latest
-    command: '--metrics-addr=:9090'
+    command: '--metrics-addr=0.0.0.0:9090'
     ports:
       - 127.0.0.1:8080:8080
       - 127.0.0.1:9090:9090
