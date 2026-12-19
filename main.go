@@ -9,14 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -24,18 +24,19 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"github.com/rgzr/sshtun"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/term"
 	"gopkg.in/yaml.v3"
+
+	"sshgut/internal/tunnel"
 )
 
 // Version is sshgut current version.
 var Version = "0.0.0"
 
 // ConfigVersion is a version of supported configuration files.
-var ConfigVersion = "2"
+var ConfigVersion = "3"
 var wg sync.WaitGroup
 
 //go:embed embedKey.ssh
@@ -50,21 +51,16 @@ var (
 	metricsAddr     = kingpin.Flag("metrics-addr", "Address for Prometheus metrics endpoint (e.g. :9090, which listens on 127.0.0.1:9090; use 0.0.0.0:9090 for all interfaces). Disabled if empty.").Default("").String()
 )
 
-// Restart pauses: the pause doubles after every failed start, up to a limit, and goes back
-// to the minimum once the tunnel has worked. Rejected or unreadable credentials start at a
-// longer pause and have a higher limit, because retrying them quickly only gets the account
-// locked or the address banned (fail2ban bans after 5 failures in 10 minutes by default).
 const (
-	restartDelayMin           = time.Second
-	restartDelayMax           = time.Minute
-	credentialRestartDelayMin = time.Minute
-	credentialRestartDelayMax = 5 * time.Minute
-
-	// stableUptime is how long a remote forward must stay up for its start to count as healthy.
-	// Without it, a server that drops the connection right after login would be retried every second.
-	stableUptime = 30 * time.Second
-
 	maxPassphraseAttempts = 3
+
+	// defaultLocalHost is used when local.host is empty.
+	defaultLocalHost = "127.0.0.1"
+	// defaultRemoteHost is used when remote.host is empty. For a remote forward it is the bind
+	// address on the server: an empty one would let the server listen on all interfaces.
+	defaultRemoteHost = "localhost"
+	// knownHostsFile is the known_hosts file looked up next to the configuration file.
+	knownHostsFile = "known_hosts"
 )
 
 // Metrics HTTP server limits, so slow or numerous clients cannot exhaust the process.
@@ -82,14 +78,15 @@ const (
 const redacted = "<redacted>"
 
 var (
-	authMethods  = []string{"password", "key", "key-encrypted", "embedKey", "embedKey-encrypted"}
-	forwardTypes = []string{"local", "remote"}
+	authMethods     = []string{"password", "key", "key-encrypted", "embedKey", "embedKey-encrypted"}
+	forwardTypes    = []string{"local", "remote"}
+	connectionTypes = []string{"on-demand", "persistent"}
 )
 
 var (
 	tunnelState = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "sshgut_tunnel_state",
-		Help: "Current state of SSH tunnel (1 = active, 0 = inactive). States: starting, started, stopped.",
+		Help: "Current state of SSH tunnel (1 = current state). States: starting, started, stopped, idle.",
 	}, []string{"name", "state"})
 
 	tunnelStateTransitions = promauto.NewCounterVec(prometheus.CounterOpts{
@@ -114,14 +111,22 @@ var (
 
 	tunnelErrors = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "sshgut_tunnel_errors_total",
-		Help: "Total number of SSH tunnel start errors.",
+		Help: "Total number of SSH tunnel errors (failed connection attempts and lost connections).",
 	}, []string{"name"})
 
 	tunnelRestarts = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "sshgut_tunnel_restarts_total",
-		Help: "Total number of tunnel restart attempts.",
+		Help: "Total number of SSH connection attempts.",
 	}, []string{"name"})
 )
+
+// stateLabels are the sshgut_tunnel_state label values of the tunnel states.
+var stateLabels = map[tunnel.State]string{
+	tunnel.StateConnecting:   "starting",
+	tunnel.StateConnected:    "started",
+	tunnel.StateDisconnected: "stopped",
+	tunnel.StateIdle:         "idle",
+}
 
 // Key is a struct with data about ssh key.
 type Key struct {
@@ -158,14 +163,22 @@ func (a Auth) MarshalYAML() (any, error) {
 
 // SSH is a struct with ssh connection properties.
 type SSH struct {
-	ForwardType  string   `yaml:"forward_type"`
-	KeyExchanges []string `yaml:"key_exchanges"`
-	Ciphers      []string `yaml:"ciphers"`
-	MACs         []string `yaml:"macs"`
-	Host         string   `yaml:"host"`
-	Port         int      `yaml:"port"`
-	User         string   `yaml:"user"`
-	Auth         Auth     `yaml:"auth"`
+	ForwardType    string   `yaml:"forward_type"`
+	ConnectionType string   `yaml:"connection_type"`
+	KeyExchanges   []string `yaml:"key_exchanges"`
+	Ciphers        []string `yaml:"ciphers"`
+	MACs           []string `yaml:"macs"`
+	Host           string   `yaml:"host"`
+	Port           int      `yaml:"port"`
+	User           string   `yaml:"user"`
+	// KnownHosts is the known_hosts file with the server's host key. Empty means the
+	// known_hosts file next to the configuration file.
+	KnownHosts string `yaml:"known_hosts"`
+	// HostKeys pins the server's host keys instead of using a known_hosts file.
+	HostKeys []string `yaml:"host_keys"`
+	// InsecureIgnoreHostKey turns off host key verification.
+	InsecureIgnoreHostKey bool `yaml:"insecure_ignore_host_key"`
+	Auth                  Auth `yaml:"auth"`
 }
 
 // Remote is a struct containing the remote `Host' and `Port' should be mapped locally.
@@ -248,24 +261,45 @@ func (configData *YamlConfig) parse(data []byte) error {
 		if errors.Is(err, io.EOF) {
 			return errors.New("configuration file is empty")
 		}
+		if configData.Version != "" && configData.Version != ConfigVersion {
+			// An older file can fail on keys this version no longer knows; report the version.
+			return versionError(configData.Version)
+		}
 		return fmt.Errorf("can not unmarshal yaml config: %w", err)
 	}
 
 	if ConfigVersion != configData.Version {
-		return fmt.Errorf("configuration version %s is not supported. Current config version is %s",
-			configData.Version, ConfigVersion)
+		return versionError(configData.Version)
 	}
 
 	return configData.validate()
 }
 
+func versionError(version string) error {
+	if version == "2" {
+		return fmt.Errorf("configuration version 2 is not supported: version %s checks the SSH server's host key. "+
+			"Set version: %q and give every tunnel ssh.known_hosts (default: a known_hosts file next to the configuration file), "+
+			"ssh.host_keys or ssh.insecure_ignore_host_key; see the README", ConfigVersion, ConfigVersion)
+	}
+	return fmt.Errorf("configuration version %s is not supported. Current config version is %s", version, ConfigVersion)
+}
+
+// The algorithm names golang.org/x/crypto/ssh implements. Unknown names in a list would be
+// dropped silently by the SSH library, and a list left empty that way makes every handshake
+// fail, so they are rejected.
+var (
+	supportedAlgorithms = ssh.SupportedAlgorithms()
+	insecureAlgorithms  = ssh.InsecureAlgorithms()
+	// acceptedAliases are names the library implements but does not list.
+	acceptedAliases = map[string]bool{"curve25519-sha256@libssh.org": true}
+)
+
 func validPort(port int) bool {
 	return port >= 1 && port <= 65535
 }
 
-// validate rejects values that the tunnel library would otherwise replace with silent
-// defaults, such as an empty auth method (which makes it try every default key and ssh-agent
-// identity) or an empty user (which becomes root).
+// validate rejects values that would otherwise be replaced with silent defaults, such as an
+// empty auth method or an empty user, and contradictory host key settings.
 func (configData *YamlConfig) validate() error {
 	if len(configData.Configs) == 0 {
 		return errors.New("no tunnels defined in configs")
@@ -307,6 +341,41 @@ func (configData *YamlConfig) validate() error {
 		if item.SSH.ForwardType != "" && !slices.Contains(forwardTypes, item.SSH.ForwardType) {
 			add("ssh.forward_type %q is not supported (allowed: %s)",
 				item.SSH.ForwardType, strings.Join(forwardTypes, ", "))
+		}
+		switch {
+		case item.SSH.ConnectionType != "" && !slices.Contains(connectionTypes, item.SSH.ConnectionType):
+			add("ssh.connection_type %q is not supported (allowed: %s)",
+				item.SSH.ConnectionType, strings.Join(connectionTypes, ", "))
+		case item.SSH.ForwardType == "remote" && item.SSH.ConnectionType == "on-demand":
+			add("ssh.connection_type on-demand is only supported with forward_type local")
+		}
+
+		switch {
+		case item.SSH.InsecureIgnoreHostKey && (len(item.SSH.HostKeys) > 0 || item.SSH.KnownHosts != ""):
+			add("ssh.insecure_ignore_host_key can not be combined with ssh.host_keys or ssh.known_hosts")
+		case len(item.SSH.HostKeys) > 0 && item.SSH.KnownHosts != "":
+			add("use either ssh.host_keys or ssh.known_hosts, not both")
+		case len(item.SSH.HostKeys) > 0:
+			if _, err := parseHostKeys(item.SSH.HostKeys); err != nil {
+				add("%v", err)
+			}
+		}
+
+		for _, list := range []struct {
+			field      string
+			names      []string
+			known      []string
+			deprecated []string
+		}{
+			{"ssh.key_exchanges", item.SSH.KeyExchanges, supportedAlgorithms.KeyExchanges, insecureAlgorithms.KeyExchanges},
+			{"ssh.ciphers", item.SSH.Ciphers, supportedAlgorithms.Ciphers, insecureAlgorithms.Ciphers},
+			{"ssh.macs", item.SSH.MACs, supportedAlgorithms.MACs, insecureAlgorithms.MACs},
+		} {
+			for _, name := range list.names {
+				if !slices.Contains(list.known, name) && !slices.Contains(list.deprecated, name) && !acceptedAliases[name] {
+					add("%s: %q is not supported (supported: %s)", list.field, name, strings.Join(list.known, ", "))
+				}
+			}
 		}
 
 		switch method := item.SSH.Auth.Method; method {
@@ -393,16 +462,12 @@ func keyData(auth Auth) ([]byte, error) {
 	return embedKey, nil
 }
 
-// parseKey checks that the key can be used with the configured passphrase, the same way
-// sshtun parses it when the tunnel starts.
-func parseKey(data []byte, auth Auth) error {
-	var err error
+// parseSigner parses a private key with the configured passphrase.
+func parseSigner(data []byte, auth Auth) (ssh.Signer, error) {
 	if isEncryptedKeyMethod(auth.Method) {
-		_, err = ssh.ParsePrivateKeyWithPassphrase(data, []byte(auth.Key.Password))
-	} else {
-		_, err = ssh.ParsePrivateKey(data)
+		return ssh.ParsePrivateKeyWithPassphrase(data, []byte(auth.Key.Password))
 	}
-	return err
+	return ssh.ParsePrivateKey(data)
 }
 
 // promptSecrets asks for the passwords and key passphrases that the configuration leaves empty.
@@ -419,8 +484,10 @@ func promptSecrets(items []ItemConfig) {
 			data, readErr := keyData(*auth)
 			for attempt := 1; ; attempt++ {
 				auth.Key.Password = getPassword("Enter key passphrase for " + target)
-				if readErr != nil || attempt == maxPassphraseAttempts ||
-					!errors.Is(parseKey(data, *auth), x509.IncorrectPasswordError) {
+				if readErr != nil || attempt == maxPassphraseAttempts {
+					break
+				}
+				if _, err := parseSigner(data, *auth); !errors.Is(err, x509.IncorrectPasswordError) {
 					break
 				}
 				fmt.Fprintln(os.Stderr, "Wrong passphrase, try again.")
@@ -430,7 +497,7 @@ func promptSecrets(items []ItemConfig) {
 }
 
 // checkKeys parses every key once at startup, so a wrong passphrase or a broken key stops
-// sshgut with a clear error instead of failing again and again in the restart loop. A key file
+// sshgut with a clear error instead of failing again and again in the retry loop. A key file
 // that can not be read yet is only a warning, because it may be mounted later.
 func checkKeys(items []ItemConfig) error {
 	for _, item := range items {
@@ -439,202 +506,240 @@ func checkKeys(items []ItemConfig) error {
 		}
 		data, err := keyData(item.SSH.Auth)
 		if err != nil {
-			log.Warn().Str("name", item.Name).Msgf("Can not read SSH key, will retry when the tunnel starts: %v", err)
+			log.Warn().Str("name", item.Name).Msgf("Can not read SSH key, will retry when connecting: %v", err)
 			continue
 		}
-		if err := parseKey(data, item.SSH.Auth); err != nil {
+		if _, err := parseSigner(data, item.SSH.Auth); err != nil {
 			return fmt.Errorf("tunnel %q can not use its SSH key: %w", item.Name, err)
 		}
 	}
 	return nil
 }
 
-// configureAuth sets the authentication method of the tunnel. It must be called before every
-// Start: sshtun reads a key reader to the end on each Start, so the embedded key needs a new one.
-func configureAuth(sshTun *sshtun.SSHTun, auth Auth) error {
+// authFunc returns the function that gives the tunnel its authentication methods. A key file
+// is read again for every connection attempt, so it can be replaced while sshgut runs.
+func authFunc(auth Auth) (func() ([]ssh.AuthMethod, error), error) {
 	switch auth.Method {
 	case "password":
-		sshTun.SetPassword(auth.Password)
-	case "key":
-		sshTun.SetKeyFile(auth.Key.Path)
-	case "key-encrypted":
-		sshTun.SetEncryptedKeyFile(auth.Key.Path, auth.Key.Password)
-	case "embedKey":
-		sshTun.SetKeyReader(bytes.NewReader(embedKey))
-	case "embedKey-encrypted":
-		sshTun.SetEncryptedKeyReader(bytes.NewReader(embedKey), auth.Key.Password)
-	default:
-		return fmt.Errorf("unsupported auth method %q", auth.Method)
-	}
-	return nil
-}
-
-// isCredentialError reports whether the server rejected the credentials, or the key could not
-// be loaded. Neither goes away by retrying.
-func isCredentialError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "ssh: unable to authenticate") || strings.HasPrefix(msg, "ssh config failed")
-}
-
-// restartBackoff computes the pause before a tunnel is started again.
-type restartBackoff struct {
-	next time.Duration
-}
-
-// delay returns the pause after a start that ended. healthy means the tunnel reached and
-// authenticated to the SSH server during that start; credentialError means it was refused.
-func (b *restartBackoff) delay(healthy, credentialError bool) time.Duration {
-	limit := restartDelayMax
-	if credentialError {
-		limit = credentialRestartDelayMax
-	}
-	if healthy || b.next == 0 {
-		b.next = restartDelayMin
-	}
-	if credentialError {
-		b.next = max(b.next, credentialRestartDelayMin)
-	}
-	current := min(b.next, limit)
-	b.next = min(current*2, limit)
-	return current
-}
-
-// startWasHealthy reports whether a start that ended at now counts as working. loginAt is when
-// the start first reached and authenticated to the SSH server (zero if it never did). In local
-// mode every start is driven by client connections, so one successful login is enough; a remote
-// forward logs in on its own, so it must also have stayed up for stableUptime.
-func startWasHealthy(loginAt time.Time, remoteForward bool, now time.Time) bool {
-	if loginAt.IsZero() {
-		return false
-	}
-	return !remoteForward || now.Sub(loginAt) >= stableUptime
-}
-
-// withJitter spreads the pause by +/-20%, so tunnels that failed together do not retry in step.
-func withJitter(d time.Duration) time.Duration {
-	spread := d * 2 / 5
-	if spread <= 0 {
-		return d
-	}
-	return d - spread/2 + rand.N(spread)
-}
-
-func createConnection(item *ItemConfig, waitGroup *sync.WaitGroup) {
-	defer waitGroup.Done()
-
-	// We make available remoteHostConfig.Server which uses port remoteHostConfig.RemotePort
-	// on localhost with port remoteHostConfig.LocalPort via sshConfig.Host using user sshConfig.User
-	// and port sshConfig.Port to connect to it.
-	sshTun := sshtun.New(item.Local.Port, item.SSH.Host, item.Remote.Port)
-	sshTun.SetRemoteHost(item.Remote.Host)
-	sshTun.SetUser(item.SSH.User)
-	sshTun.SetPort(item.SSH.Port)
-
-	// Bind tunnel in the most obvious way and cover cases where `localHost` is not set in the remote config
-	if item.Local.Host != "" {
-		sshTun.SetLocalHost(item.Local.Host)
-	} else {
-		item.Local.Host = "127.0.0.1"
-		sshTun.SetLocalHost(item.Local.Host)
-	}
-
-	remoteForward := item.SSH.ForwardType == "remote"
-	if remoteForward {
-		sshTun.SetForwardType(sshtun.Remote)
-	}
-
-	// Supported, forbidden and preferred values
-	// are in https://pkg.go.dev/golang.org/x/crypto/ssh#Config
-	sshTun.SetKeyExchanges(item.SSH.KeyExchanges)
-	sshTun.SetCiphers(item.SSH.Ciphers)
-	sshTun.SetMACs(item.SSH.MACs)
-
-	// loginAt holds the time (UnixNano) when the current start first reached and authenticated
-	// to the SSH server, or 0. It decides whether the restart pause goes back to the minimum.
-	var loginAt atomic.Int64
-	markLogin := func() { loginAt.CompareAndSwap(0, time.Now().UnixNano()) }
-
-	// We print each tunneled state to see the connections status
-	sshTun.SetTunneledConnState(func(tun *sshtun.SSHTun, state *sshtun.TunneledConnState) {
-		if *debugMode {
-			log.Debug().Str("status", "ok").Str("name", item.Name).Msgf("%+v", state)
-		}
-		if state.Ready {
-			markLogin()
-			tunneledConnectionsTotal.WithLabelValues(item.Name).Inc()
-			tunneledConnectionsActive.WithLabelValues(item.Name).Inc()
-		}
-		if state.Closed {
-			tunneledConnectionsActive.WithLabelValues(item.Name).Dec()
-		}
-		if state.Error != nil {
-			tunneledConnectionErrors.WithLabelValues(item.Name).Inc()
-		}
-	})
-
-	// We set a callback to know when the tunnel is ready
-	sshTun.SetConnState(func(tun *sshtun.SSHTun, state sshtun.ConnState) {
-		switch state {
-		case sshtun.StateStarting:
-			log.Info().Str("status", "starting").Str("name", item.Name).Msgf("Host %v port %v available on %v:%v",
-				item.Remote.Host, item.Remote.Port, item.Local.Host, item.Local.Port)
-			tunnelState.WithLabelValues(item.Name, "starting").Set(1)
-			tunnelState.WithLabelValues(item.Name, "started").Set(0)
-			tunnelState.WithLabelValues(item.Name, "stopped").Set(0)
-			tunnelStateTransitions.WithLabelValues(item.Name, "starting").Inc()
-		case sshtun.StateStarted:
-			// In remote mode the SSH login and the remote listen have both succeeded by now.
-			// In local mode only the local listener is up; the SSH login happens per connection.
-			if remoteForward {
-				markLogin()
+		methods := []ssh.AuthMethod{ssh.Password(auth.Password)}
+		return func() ([]ssh.AuthMethod, error) { return methods, nil }, nil
+	case "key", "key-encrypted":
+		return func() ([]ssh.AuthMethod, error) {
+			data, err := os.ReadFile(auth.Key.Path)
+			if err != nil {
+				return nil, err
 			}
-			log.Info().Str("status", "started").Str("name", item.Name).Msgf("Host %v port %v available on %v:%v",
-				item.Remote.Host, item.Remote.Port, item.Local.Host, item.Local.Port)
-			tunnelState.WithLabelValues(item.Name, "starting").Set(0)
-			tunnelState.WithLabelValues(item.Name, "started").Set(1)
-			tunnelState.WithLabelValues(item.Name, "stopped").Set(0)
-			tunnelStateTransitions.WithLabelValues(item.Name, "started").Inc()
-		case sshtun.StateStopped:
-			log.Info().Str("status", "stopped").Str("name", item.Name).Msgf("Host %v port %v available on %v:%v",
-				item.Remote.Host, item.Remote.Port, item.Local.Host, item.Local.Port)
-			tunnelState.WithLabelValues(item.Name, "starting").Set(0)
-			tunnelState.WithLabelValues(item.Name, "started").Set(0)
-			tunnelState.WithLabelValues(item.Name, "stopped").Set(1)
-			tunnelStateTransitions.WithLabelValues(item.Name, "stopped").Inc()
-		}
-	})
-
-	// We start the tunnel (and restart it every time it is stopped, with a growing pause)
-	backoff := restartBackoff{}
-	for {
-		if err := configureAuth(sshTun, item.SSH.Auth); err != nil {
-			log.Fatal().Str("status", "error").Str("name", item.Name).Msgf("Can not configure SSH auth: %v", err)
-		}
-		loginAt.Store(0)
-		tunnelRestarts.WithLabelValues(item.Name).Inc()
-		err := sshTun.Start(context.Background())
-
-		var login time.Time
-		if nanos := loginAt.Load(); nanos != 0 {
-			login = time.Unix(0, nanos)
-		}
-		healthy := startWasHealthy(login, remoteForward, time.Now())
-		credentialError := isCredentialError(err)
-		wait := withJitter(backoff.delay(healthy, credentialError))
+			signer, err := parseSigner(data, auth)
+			if err != nil {
+				return nil, fmt.Errorf("parsing %s: %w", auth.Key.Path, err)
+			}
+			return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil
+		}, nil
+	case "embedKey", "embedKey-encrypted":
+		signer, err := parseSigner(embedKey, auth)
 		if err != nil {
-			tunnelErrors.WithLabelValues(item.Name).Inc()
-			event := log.Error().Str("status", "error").Str("name", item.Name).
-				Str("retry_in", wait.Round(100*time.Millisecond).String())
-			if credentialError {
-				event = event.Bool("credentials_rejected", true)
-			}
-			event.Msgf("SSH tunnel error: %v", err)
+			return nil, fmt.Errorf("parsing the embedded key: %w", err)
 		}
-		time.Sleep(wait)
+		methods := []ssh.AuthMethod{ssh.PublicKeys(signer)}
+		return func() ([]ssh.AuthMethod, error) { return methods, nil }, nil
 	}
+	return nil, fmt.Errorf("unsupported auth method %q", auth.Method)
+}
+
+// parseHostKeys parses ssh.host_keys entries. An entry is a public key as in an
+// authorized_keys or *.pub file ("ssh-ed25519 AAAA..."), or a line printed by ssh-keyscan
+// ("host ssh-ed25519 AAAA...").
+func parseHostKeys(entries []string) ([]ssh.PublicKey, error) {
+	keys := make([]ssh.PublicKey, 0, len(entries))
+	for index, entry := range entries {
+		key, _, _, rest, err := ssh.ParseAuthorizedKey([]byte(entry))
+		if err != nil {
+			return nil, fmt.Errorf("ssh.host_keys[%d]: %w", index, err)
+		}
+		if len(bytes.TrimSpace(rest)) > 0 {
+			return nil, fmt.Errorf("ssh.host_keys[%d]: one key per entry", index)
+		}
+		if _, ok := key.(*ssh.Certificate); ok {
+			return nil, fmt.Errorf("ssh.host_keys[%d]: certificates are not supported, give the server's public key", index)
+		}
+		keys = append(keys, key)
+	}
+	return keys, nil
+}
+
+// knownHostsPath resolves ssh.known_hosts: empty means the file next to the configuration
+// file, "~/" is the home directory, and other relative paths are relative to the
+// configuration file's directory.
+func knownHostsPath(path, configDir string) string {
+	switch {
+	case path == "":
+		return filepath.Join(configDir, knownHostsFile)
+	case strings.HasPrefix(path, "~/"):
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, path[2:])
+		}
+	case !filepath.IsAbs(path):
+		return filepath.Join(configDir, path)
+	}
+	return path
+}
+
+// hostKeyCheck is how a tunnel verifies the SSH server.
+type hostKeyCheck struct {
+	callback   ssh.HostKeyCallback
+	algorithms []string
+}
+
+// newHostKeyCheck sets up the host key verification of a tunnel. With known_hosts, the file
+// must exist and have a key for the server.
+func newHostKeyCheck(cfg SSH, configDir string) (hostKeyCheck, error) {
+	switch {
+	case cfg.InsecureIgnoreHostKey:
+		return hostKeyCheck{callback: ssh.InsecureIgnoreHostKey()}, nil
+	case len(cfg.HostKeys) > 0:
+		keys, err := parseHostKeys(cfg.HostKeys)
+		if err != nil {
+			return hostKeyCheck{}, err
+		}
+		callback, algorithms := tunnel.FixedHostKeys(keys)
+		return hostKeyCheck{callback: callback, algorithms: algorithms}, nil
+	}
+
+	path := knownHostsPath(cfg.KnownHosts, configDir)
+	serverAddr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+	callback, algorithms, err := tunnel.KnownHosts(path, serverAddr)
+	if err != nil {
+		return hostKeyCheck{}, fmt.Errorf("can not verify the SSH server with %s: %w. "+
+			"Add its key with `ssh-keyscan -p %d %s >> %s` and compare the fingerprints "+
+			"(`ssh-keygen -lf %s`) with the ones the server's administrator gives you",
+			path, err, cfg.Port, cfg.Host, path, path)
+	}
+	return hostKeyCheck{callback: callback, algorithms: algorithms}, nil
+}
+
+// describe returns the log message for a tunnel.
+func describe(item *ItemConfig) string {
+	if item.SSH.ForwardType == "remote" {
+		return fmt.Sprintf("Local %s:%d available on %s as %s:%d",
+			item.Local.Host, item.Local.Port, item.SSH.Host, item.Remote.Host, item.Remote.Port)
+	}
+	return fmt.Sprintf("Host %v port %v available on %v:%v",
+		item.Remote.Host, item.Remote.Port, item.Local.Host, item.Local.Port)
+}
+
+// tunnelHooks reports what a tunnel does through logs and metrics.
+func tunnelHooks(item *ItemConfig) tunnel.Hooks {
+	name := item.Name
+	message := describe(item)
+	return tunnel.Hooks{
+		State: func(state tunnel.State) {
+			label := stateLabels[state]
+			if state == tunnel.StateConnecting {
+				tunnelRestarts.WithLabelValues(name).Inc()
+			}
+			for _, other := range stateLabels {
+				value := 0.0
+				if other == label {
+					value = 1
+				}
+				tunnelState.WithLabelValues(name, other).Set(value)
+			}
+			tunnelStateTransitions.WithLabelValues(name, label).Inc()
+			log.Info().Str("status", label).Str("name", name).Msg(message)
+		},
+		Error: func(err *tunnel.Error, retryIn time.Duration) {
+			tunnelErrors.WithLabelValues(name).Inc()
+			event := log.Error().Str("status", "error").Str("name", name).Str("stage", err.Stage.String())
+			if retryIn > 0 {
+				event = event.Str("retry_in", retryIn.Round(100*time.Millisecond).String())
+			}
+			switch err.Stage {
+			case tunnel.StageAuth, tunnel.StageCredentials:
+				event = event.Bool("credentials_rejected", true)
+			case tunnel.StageHostKey:
+				event = event.Bool("host_key_rejected", true)
+			}
+			event.Msgf("SSH tunnel error: %v", err.Err)
+		},
+		ConnOpened: func(from string) {
+			tunneledConnectionsTotal.WithLabelValues(name).Inc()
+			tunneledConnectionsActive.WithLabelValues(name).Inc()
+			if *debugMode {
+				log.Debug().Str("status", "ok").Str("name", name).Msgf("connection from %s established", from)
+			}
+		},
+		ConnClosed: func(from string, err error) {
+			tunneledConnectionsActive.WithLabelValues(name).Dec()
+			if err != nil {
+				tunneledConnectionErrors.WithLabelValues(name).Inc()
+			}
+			if *debugMode {
+				log.Debug().Str("status", "ok").Str("name", name).AnErr("error", err).Msgf("connection from %s closed", from)
+			}
+		},
+		ConnFailed: func(from string, err error) {
+			tunneledConnectionErrors.WithLabelValues(name).Inc()
+			if errors.Is(err, tunnel.ErrNotConnected) {
+				// Expected while the SSH connection is down; the tunnel error is logged already.
+				if *debugMode {
+					log.Debug().Str("status", "error").Str("name", name).Msgf("connection from %s refused: %v", from, err)
+				}
+				return
+			}
+			log.Warn().Str("status", "error").Str("name", name).Msgf("connection from %s failed: %v", from, err)
+		},
+	}
+}
+
+// sshClientConfig returns the SSH client settings of a configuration item: the user, the host
+// key check and the algorithm lists.
+func sshClientConfig(item *ItemConfig, check hostKeyCheck) *ssh.ClientConfig {
+	return &ssh.ClientConfig{
+		User:              item.SSH.User,
+		HostKeyCallback:   check.callback,
+		HostKeyAlgorithms: check.algorithms,
+		// Supported, forbidden and preferred values
+		// are in https://pkg.go.dev/golang.org/x/crypto/ssh#Config
+		Config: ssh.Config{
+			KeyExchanges: item.SSH.KeyExchanges,
+			Ciphers:      item.SSH.Ciphers,
+			MACs:         item.SSH.MACs,
+		},
+	}
+}
+
+// buildTunnel creates the tunnel of a configuration item. Secrets must have been prompted for.
+func buildTunnel(item *ItemConfig, check hostKeyCheck) (*tunnel.Tunnel, error) {
+	if item.Local.Host == "" {
+		item.Local.Host = defaultLocalHost
+	}
+	if item.Remote.Host == "" {
+		item.Remote.Host = defaultRemoteHost
+	}
+
+	auth, err := authFunc(item.SSH.Auth)
+	if err != nil {
+		return nil, err
+	}
+
+	forward, connection := tunnel.Local, tunnel.OnDemand
+	if item.SSH.ConnectionType == "persistent" {
+		connection = tunnel.Persistent
+	}
+	if item.SSH.ForwardType == "remote" {
+		forward, connection = tunnel.Remote, tunnel.Persistent
+	}
+
+	return tunnel.New(tunnel.Config{
+		ServerAddr: net.JoinHostPort(item.SSH.Host, strconv.Itoa(item.SSH.Port)),
+		SSH:        sshClientConfig(item, check),
+		Auth:       auth,
+		Forward:    forward,
+		Connection: connection,
+		LocalAddr:  net.JoinHostPort(item.Local.Host, strconv.Itoa(item.Local.Port)),
+		RemoteAddr: net.JoinHostPort(item.Remote.Host, strconv.Itoa(item.Remote.Port)),
+		Hooks:      tunnelHooks(item),
+	})
 }
 
 // metricsListenAddr returns the address to listen on. An address without a host part, such
@@ -723,6 +828,22 @@ func main() {
 		log.Fatal().Str("status", "not started").Msgf("%v", err)
 	}
 
+	// Host keys are checked before passwords are asked, so a missing known_hosts entry does
+	// not waste the typing.
+	configDir := filepath.Dir(*configPath)
+	checks := make([]hostKeyCheck, len(finalConfigs))
+	for index, item := range finalConfigs {
+		check, err := newHostKeyCheck(item.SSH, configDir)
+		if err != nil {
+			log.Fatal().Str("status", "not started").Str("name", item.Name).Msgf("%v", err)
+		}
+		if item.SSH.InsecureIgnoreHostKey {
+			log.Warn().Str("name", item.Name).Msg("SSH host key verification is turned off: " +
+				"anyone who can intercept the connection can impersonate the server and read the password and the traffic")
+		}
+		checks[index] = check
+	}
+
 	if *metricsAddr != "" {
 		startMetricsServer(*metricsAddr)
 	}
@@ -733,9 +854,17 @@ func main() {
 		log.Fatal().Str("status", "not started").Msgf("%v", err)
 	}
 
-	wg.Add(len(finalConfigs))
+	tunnels := make([]*tunnel.Tunnel, len(finalConfigs))
 	for index := range finalConfigs {
-		go createConnection(&finalConfigs[index], &wg)
+		tun, err := buildTunnel(&finalConfigs[index], checks[index])
+		if err != nil {
+			log.Fatal().Str("status", "not started").Str("name", finalConfigs[index].Name).Msgf("%v", err)
+		}
+		tunnels[index] = tun
+	}
+
+	for _, tun := range tunnels {
+		wg.Go(func() { _ = tun.Run(context.Background()) })
 	}
 	wg.Wait()
 }
