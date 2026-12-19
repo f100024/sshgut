@@ -1,24 +1,38 @@
 ---
-version: "2"
+version: "3"
 configs:
   - name: server_name_1 # Server name id
     local: 
       host: 127.0.0.1 # Local interface for mapping
       port: 8080 # Local port for mapping
     remote:
-      host: 1.1.1.1 # Remote host for the mapping to the local host
-      port: 11111 # Remote port for the mapping to the local host
+      host: 192.0.2.10 # Remote host for the mapping to the local host
+      port: 5432 # Remote port for the mapping to the local host
     ssh:
       # Forward type. Allowed values local | remote, default: local.
-      forward_type: local 
-      host: 11.11.11.11
+      forward_type: local
+      # When a local forward holds its SSH connection. Allowed values:
+      #   on-demand (default): connect when the first client connects, disconnect 10 seconds after the last one leaves;
+      #   persistent: keep the connection up all the time and reconnect when it drops.
+      # Remote forwards are always persistent.
+      connection_type: on-demand
+      host: 198.51.100.20
       user: user1
       port: 22
+      # Server host key verification, one of:
+      #   known_hosts: path to a known_hosts file (relative paths are relative to this file).
+      #     Default: the file "known_hosts" next to this configuration file.
+      #     Create it with: ssh-keyscan -p 22 198.51.100.20 >> known_hosts
+      #     and compare the fingerprints (ssh-keygen -lf known_hosts) with the server's.
+      #   host_keys: the server's public keys, for example from /etc/ssh/ssh_host_ed25519_key.pub.
+      #   insecure_ignore_host_key: true turns verification off (not recommended).
+      # known_hosts: known_hosts
+      # host_keys:
+      #   - ssh-ed25519 AAAA...
       auth:
         # Auth method. Allowed values password | key | key-encrypted | embedKey | embedKey-encrypted. If set *encrypted or password, but password was not set, it will asked.
         method: password 
-        password: 1
+        password:
         key:
           path:
           password: 
-

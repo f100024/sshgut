@@ -1,15 +1,15 @@
 ---
-version: "2"
+version: "3"
 configs:
   - name: server_name_1
     local:
       host: 127.0.0.1
       port: 8080
     remote:
-      host: 1.1.1.1
+      host: 192.0.2.1
       port: 11111
     ssh:
-      host: 11.11.11.11
+      host: 198.51.100.11
       user: user1
       port: 22
       auth:
@@ -24,12 +24,14 @@ configs:
       host: 127.0.0.1
       port: 8080
     remote:
-      host: 2.2.2.2
+      host: 192.0.2.2
       port: 22222
     ssh:
-      host: 22.22.22.22
+      connection_type: persistent
+      host: 198.51.100.22
       user: user2
       port: 22
+      known_hosts: hosts/known_hosts
       auth:
         method: key
         key:
@@ -40,12 +42,14 @@ configs:
       host: 127.0.0.1
       port: 8888
     remote:
-      host: 3.3.3.3
+      host: 192.0.2.3
       port: 33333
     ssh:
-      host: 33.33.33.33
+      host: 198.51.100.33
       user: user3
       port: 22
+      host_keys:
+        - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF998bSfpEQjFAbskhImggxSvkwC9jWZEQlt11Zk86eL
       auth:
         method: embedKey
 
@@ -54,12 +58,13 @@ configs:
       host: 127.0.0.1
       port: 8888
     remote:
-      host: 4.4.4.4
+      host: 192.0.2.4
       port: 44444
     ssh:
-      host: 44.44.44.44
+      forward_type: remote
+      host: 198.51.100.44
       user: user4
-      port: 22
+      port: 2222
       auth:
         method: key-encrypted
         key:
@@ -71,12 +76,13 @@ configs:
       host: 127.0.0.1
       port: 8888
     remote:
-      host: 5.5.5.5
+      host: 192.0.2.5
       port: 55555
     ssh:
-      host: 55.55.55.55
+      host: 198.51.100.55
       user: user5
       port: 22
+      insecure_ignore_host_key: true
       auth:
         method: embedKey-encrypted
         key:
