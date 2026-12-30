@@ -79,7 +79,7 @@ const redacted = "<redacted>"
 
 var (
 	authMethods     = []string{"password", "key", "key-encrypted", "embedKey", "embedKey-encrypted"}
-	forwardTypes    = []string{"local", "remote"}
+	forwardTypes    = []string{"local", "remote", "dynamic"}
 	connectionTypes = []string{"on-demand", "persistent"}
 )
 
@@ -182,6 +182,7 @@ type SSH struct {
 }
 
 // Remote is a struct containing the remote `Host' and `Port' should be mapped locally.
+// It is not used with forward type dynamic.
 type Remote struct {
 	Host string `yaml:"host"`
 	Port int    `yaml:"port"`
@@ -326,7 +327,11 @@ func (configData *YamlConfig) validate() error {
 		if !validPort(item.Local.Port) {
 			add("local.port must be between 1 and 65535, got %d", item.Local.Port)
 		}
-		if !validPort(item.Remote.Port) {
+		if item.SSH.ForwardType == "dynamic" {
+			if item.Remote != (Remote{}) {
+				add("remote can not be set with forward_type dynamic: every client of the SOCKS5 proxy says where to connect to")
+			}
+		} else if !validPort(item.Remote.Port) {
 			add("remote.port must be between 1 and 65535, got %d", item.Remote.Port)
 		}
 		if item.SSH.Host == "" {
@@ -347,7 +352,7 @@ func (configData *YamlConfig) validate() error {
 			add("ssh.connection_type %q is not supported (allowed: %s)",
 				item.SSH.ConnectionType, strings.Join(connectionTypes, ", "))
 		case item.SSH.ForwardType == "remote" && item.SSH.ConnectionType == "on-demand":
-			add("ssh.connection_type on-demand is only supported with forward_type local")
+			add("ssh.connection_type on-demand is only supported with forward_type local or dynamic")
 		}
 
 		switch {
@@ -617,11 +622,25 @@ func newHostKeyCheck(cfg SSH, configDir string) (hostKeyCheck, error) {
 	return hostKeyCheck{callback: callback, algorithms: algorithms}, nil
 }
 
+// isLoopbackHost reports whether a port that listens on host can be reached from this machine
+// only. Host names other than localhost are not resolved: they count as reachable.
+func isLoopbackHost(host string) bool {
+	if host == "" { // defaultLocalHost
+		return true
+	}
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
+}
+
 // describe returns the log message for a tunnel.
 func describe(item *ItemConfig) string {
-	if item.SSH.ForwardType == "remote" {
+	switch item.SSH.ForwardType {
+	case "remote":
 		return fmt.Sprintf("Local %s:%d available on %s as %s:%d",
 			item.Local.Host, item.Local.Port, item.SSH.Host, item.Remote.Host, item.Remote.Port)
+	case "dynamic":
+		return fmt.Sprintf("SOCKS5 proxy through %s available on %s:%d",
+			item.SSH.Host, item.Local.Host, item.Local.Port)
 	}
 	return fmt.Sprintf("Host %v port %v available on %v:%v",
 		item.Remote.Host, item.Remote.Port, item.Local.Host, item.Local.Port)
@@ -713,7 +732,7 @@ func buildTunnel(item *ItemConfig, check hostKeyCheck) (*tunnel.Tunnel, error) {
 	if item.Local.Host == "" {
 		item.Local.Host = defaultLocalHost
 	}
-	if item.Remote.Host == "" {
+	if item.Remote.Host == "" && item.SSH.ForwardType != "dynamic" {
 		item.Remote.Host = defaultRemoteHost
 	}
 
@@ -726,8 +745,12 @@ func buildTunnel(item *ItemConfig, check hostKeyCheck) (*tunnel.Tunnel, error) {
 	if item.SSH.ConnectionType == "persistent" {
 		connection = tunnel.Persistent
 	}
-	if item.SSH.ForwardType == "remote" {
+	remoteAddr := net.JoinHostPort(item.Remote.Host, strconv.Itoa(item.Remote.Port))
+	switch item.SSH.ForwardType {
+	case "remote":
 		forward, connection = tunnel.Remote, tunnel.Persistent
+	case "dynamic":
+		forward, remoteAddr = tunnel.Dynamic, ""
 	}
 
 	return tunnel.New(tunnel.Config{
@@ -737,7 +760,7 @@ func buildTunnel(item *ItemConfig, check hostKeyCheck) (*tunnel.Tunnel, error) {
 		Forward:    forward,
 		Connection: connection,
 		LocalAddr:  net.JoinHostPort(item.Local.Host, strconv.Itoa(item.Local.Port)),
-		RemoteAddr: net.JoinHostPort(item.Remote.Host, strconv.Itoa(item.Remote.Port)),
+		RemoteAddr: remoteAddr,
 		Hooks:      tunnelHooks(item),
 	})
 }
@@ -840,6 +863,10 @@ func main() {
 		if item.SSH.InsecureIgnoreHostKey {
 			log.Warn().Str("name", item.Name).Msg("SSH host key verification is turned off: " +
 				"anyone who can intercept the connection can impersonate the server and read the password and the traffic")
+		}
+		if item.SSH.ForwardType == "dynamic" && !isLoopbackHost(item.Local.Host) {
+			log.Warn().Str("name", item.Name).Msgf("SOCKS5 proxy %s:%d can be reachable from the network and has no authentication: "+
+				"whoever reaches it can connect to everything the SSH server can", item.Local.Host, item.Local.Port)
 		}
 		checks[index] = check
 	}

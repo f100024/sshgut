@@ -1,7 +1,7 @@
-// Package tunnel forwards a TCP port over SSH, in either direction, and keeps the forward
-// working across SSH disconnects.
+// Package tunnel forwards a TCP port over SSH, in either direction, or serves a SOCKS5 proxy
+// that connects from the SSH server, and keeps the forward working across SSH disconnects.
 //
-// Unlike a forward that is torn down and rebuilt on every failure, a local forward keeps its
+// Unlike a forward that is torn down and rebuilt on every failure, a local one keeps its
 // listening port open for as long as the tunnel runs: only the SSH connection behind it is
 // replaced. Connection attempts are serialized and paced (see the RetryDelay constants), and an
 // on-demand connection outlives its last client for a while (Config.IdleTimeout), so a burst of
@@ -32,9 +32,12 @@ const (
 	// Remote listens on the SSH server and forwards to an address reachable from this machine
 	// (like ssh -R).
 	Remote
+	// Dynamic listens on this machine as a SOCKS5 proxy: every client says which address, as
+	// seen from the SSH server, it wants to connect to (like ssh -D).
+	Dynamic
 )
 
-// ConnectionType says when a local forward holds its SSH connection.
+// ConnectionType says when a Local or Dynamic forward holds its SSH connection.
 type ConnectionType int
 
 const (
@@ -172,6 +175,13 @@ const (
 // tcpKeepAlive is the TCP keepalive period of the connection to the SSH server.
 const tcpKeepAlive = 30 * time.Second
 
+// openingPatience is how many times Config.Timeout the server may stay silent after a keepalive
+// request while it opens a connection for a client of a Dynamic forward. OpenSSH looks up host
+// names one after another and answers nothing on the SSH connection meanwhile, so one client
+// asking for a name whose DNS servers are slow would otherwise look like a dead connection, and
+// cost all the others theirs. It is limited because a dead network looks the same.
+const openingPatience = 4
+
 // Config describes a tunnel.
 type Config struct {
 	// ServerAddr is the SSH server address, "host:port".
@@ -184,18 +194,19 @@ type Config struct {
 	Auth func() ([]ssh.AuthMethod, error)
 	// Forward is the direction of the forward.
 	Forward ForwardType
-	// Connection says when a Local forward holds its SSH connection. Remote forwards are
-	// always Persistent.
+	// Connection says when a Local or Dynamic forward holds its SSH connection. Remote
+	// forwards are always Persistent.
 	Connection ConnectionType
-	// LocalAddr is the address on this machine, "host:port": listened on for Local, dialled
-	// for Remote.
+	// LocalAddr is the address on this machine, "host:port": listened on for Local and
+	// Dynamic, dialled for Remote.
 	LocalAddr string
 	// RemoteAddr is the address as seen from the SSH server, "host:port": dialled for Local,
-	// listened on for Remote.
+	// listened on for Remote. It must be empty for Dynamic, where every client names its own.
 	RemoteAddr string
 	// Timeout bounds a connection attempt (the TCP connection to the SSH server and the SSH
-	// handshake including authentication, together) and how long the server may stay silent
-	// after a keepalive request. Zero means DefaultTimeout.
+	// handshake including authentication, together), how long the server may stay silent
+	// after a keepalive request (see also openingPatience), and how long a client of a Dynamic
+	// forward may take to say where it wants to connect to. Zero means DefaultTimeout.
 	Timeout time.Duration
 	// KeepAliveInterval is how often the SSH connection is checked. Zero means
 	// DefaultKeepAliveInterval.
@@ -228,10 +239,14 @@ func New(cfg Config) (*Tunnel, error) {
 		return nil, errors.New("tunnel: SSH.HostKeyCallback is required")
 	case cfg.Auth == nil:
 		return nil, errors.New("tunnel: Auth is required")
-	case cfg.LocalAddr == "" || cfg.RemoteAddr == "":
-		return nil, errors.New("tunnel: LocalAddr and RemoteAddr are required")
-	case cfg.Forward != Local && cfg.Forward != Remote:
+	case cfg.Forward != Local && cfg.Forward != Remote && cfg.Forward != Dynamic:
 		return nil, fmt.Errorf("tunnel: unknown forward type %d", cfg.Forward)
+	case cfg.LocalAddr == "":
+		return nil, errors.New("tunnel: LocalAddr is required")
+	case cfg.Forward != Dynamic && cfg.RemoteAddr == "":
+		return nil, errors.New("tunnel: RemoteAddr is required")
+	case cfg.Forward == Dynamic && cfg.RemoteAddr != "":
+		return nil, errors.New("tunnel: RemoteAddr can not be set for a Dynamic forward")
 	case cfg.Connection != OnDemand && cfg.Connection != Persistent:
 		return nil, fmt.Errorf("tunnel: unknown connection type %d", cfg.Connection)
 	}
@@ -315,6 +330,7 @@ type session struct {
 	started time.Time
 	done    chan struct{}   // closed when the connection has ended
 	ctx     context.Context // cancelled when the connection has ended
+	opening atomic.Int32    // connections being opened for clients of a Dynamic forward
 
 	mu     sync.Mutex
 	reason error     // why the connection ended
@@ -480,7 +496,8 @@ func (t *Tunnel) connect(ctx context.Context) (*session, *Error) {
 // The answer to a keepalive request can be queued behind data the server is still sending,
 // which on a slow link may take longer than the timeout. Data arriving shows just as well that
 // the server is alive, so the connection is closed only when the server has been completely
-// silent for the timeout since the request.
+// silent for the timeout since the request, or for longer while it opens a connection for a
+// client of a Dynamic forward (see openingPatience).
 func (t *Tunnel) keepAlive(s *session, conn *activityConn) {
 	interval := time.NewTimer(t.cfg.KeepAliveInterval)
 	defer interval.Stop()
@@ -507,6 +524,7 @@ func (t *Tunnel) keepAlive(s *session, conn *activityConn) {
 // awaitKeepAlive waits for the answer to a keepalive request, and reports whether the
 // connection is still alive.
 func (t *Tunnel) awaitKeepAlive(s *session, conn *activityConn, answered <-chan error) bool {
+	asked := time.Now()
 	timer := time.NewTimer(t.cfg.Timeout)
 	defer timer.Stop()
 	for {
@@ -518,11 +536,16 @@ func (t *Tunnel) awaitKeepAlive(s *session, conn *activityConn, answered <-chan 
 			}
 			return true
 		case <-timer.C:
-			if silent := conn.silentFor(); silent < t.cfg.Timeout {
-				timer.Reset(t.cfg.Timeout - silent)
+			limit := t.cfg.Timeout
+			if s.opening.Load() > 0 {
+				limit *= openingPatience
+			}
+			if silent := min(conn.silentFor(), time.Since(asked)); silent < limit {
+				// Not longer than the timeout, to notice when nothing is being opened any more.
+				timer.Reset(min(limit-silent, t.cfg.Timeout))
 				continue
 			}
-			s.fail(fmt.Errorf("no answer to keepalive and no data within %s", t.cfg.Timeout))
+			s.fail(fmt.Errorf("no answer to keepalive and no data within %s", limit))
 			return false
 		case <-s.done:
 			return false
@@ -585,25 +608,58 @@ type clientSource interface {
 	release(*session)
 }
 
+// handleLocal forwards conn, a client of a Local or Dynamic forward.
 func (t *Tunnel) handleLocal(ctx context.Context, conn net.Conn, source clientSource) {
 	from := conn.RemoteAddr().String()
-	s, err := source.acquire(ctx)
-	if err != nil {
+	dynamic := t.cfg.Forward == Dynamic
+	fail := func(err error) {
 		conn.Close()
 		if ctx.Err() == nil {
 			t.connFailed(from, err)
 		}
+	}
+
+	addr := t.cfg.RemoteAddr
+	if dynamic {
+		// Before an SSH connection is made, so that a client that does not speak SOCKS (a port
+		// scan, a wrong proxy setting) does not cause a login.
+		var err error
+		if addr, err = t.acceptSOCKS(ctx, conn); err != nil {
+			fail(err)
+			return
+		}
+	}
+
+	s, err := source.acquire(ctx)
+	if err != nil {
+		if dynamic {
+			_ = writeSOCKSReply(conn, socksReplyFor(err))
+		}
+		fail(err)
 		return
 	}
 	defer source.release(s)
 
-	target, err := s.DialContext(ctx, "tcp", t.cfg.RemoteAddr)
+	if dynamic {
+		s.opening.Add(1)
+	}
+	target, err := s.DialContext(ctx, "tcp", addr)
+	if dynamic {
+		s.opening.Add(-1)
+	}
 	if err != nil {
-		conn.Close()
-		if ctx.Err() == nil {
-			t.connFailed(from, fmt.Errorf("SSH server could not connect to %s: %w", t.cfg.RemoteAddr, err))
+		if dynamic {
+			_ = writeSOCKSReply(conn, socksReplyFor(err))
 		}
+		fail(fmt.Errorf("SSH server could not connect to %s: %w", addr, err))
 		return
+	}
+	if dynamic {
+		if err := writeSOCKSReply(conn, socksSucceeded); err != nil {
+			target.Close()
+			fail(fmt.Errorf("answering the SOCKS request: %w", err))
+			return
+		}
 	}
 	t.connOpened(from)
 	t.connClosed(from, proxy(ctx, s, conn, target))

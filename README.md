@@ -1,6 +1,6 @@
 # SSHGUT
 
-The project is used to set up ssh tunnels (local and remote port forwarding) described in a configuration file. It is built on [golang.org/x/crypto/ssh](https://pkg.go.dev/golang.org/x/crypto/ssh).
+The project is used to set up ssh tunnels (local and remote port forwarding, and dynamic forwarding: a SOCKS5 proxy) described in a configuration file. It is built on [golang.org/x/crypto/ssh](https://pkg.go.dev/golang.org/x/crypto/ssh).
 
 
 ## Configuration
@@ -23,9 +23,9 @@ configs:
       # Remote port for the mapping to the local host
       port: 5432
     ssh:
-      # Forward type. Allowed values local | remote, default: local.
+      # Forward type. Allowed values local | remote | dynamic, default: local.
       forward_type: local
-      # When a local forward holds its SSH connection. Allowed values on-demand | persistent, default: on-demand.
+      # When a local or dynamic forward holds its SSH connection. Allowed values on-demand | persistent, default: on-demand.
       connection_type: on-demand
       key_exchanges: # Optional
         - mlkem768x25519-sha256
@@ -74,14 +74,48 @@ Compare the fingerprints that `ssh-keygen -lf` prints with the ones of the serve
 
 ### Connection types
 
-For `forward_type: local`, `ssh.connection_type` says when the SSH connection is held:
+For `forward_type: local` and `forward_type: dynamic`, `ssh.connection_type` says when the SSH connection is held:
 
-- **`on-demand`** (default): sshgut connects when the first client connects to the local port, and disconnects when no client has used the connection for 10 seconds. Clients that connect one after another, or retry, share one SSH login.
+- **`on-demand`** (default): sshgut connects when the first client connects to the local port (for a dynamic forward: when the client has sent a valid SOCKS5 request), and disconnects when no client has used the connection for 10 seconds. Clients that connect one after another, or retry, share one SSH login.
 - **`persistent`**: sshgut keeps the SSH connection up all the time, so clients do not wait for a connection to be set up.
 
 `forward_type: remote` is always persistent: the server must keep listening on the remote port.
 
-In both cases the local port stays open while sshgut runs; only the SSH connection behind it is replaced. SSH connections are checked with a keepalive every 30 seconds and closed if the server then sends nothing for 15 seconds (data still arriving counts as an answer, so a busy slow link is not cut). A connection attempt (TCP connection, handshake and authentication together) times out after 15 seconds. When an SSH connection is lost, the client connections forwarded through it are closed.
+In both cases the local port stays open while sshgut runs; only the SSH connection behind it is replaced. SSH connections are checked with a keepalive every 30 seconds and closed if the server then sends nothing for 15 seconds (data still arriving counts as an answer, so a busy slow link is not cut; for the exception with dynamic forwards, see [Slow DNS](#dynamic-forwarding-socks5-proxy)). A connection attempt (TCP connection, handshake and authentication together) times out after 15 seconds. When an SSH connection is lost, the client connections forwarded through it are closed.
+
+### Dynamic forwarding (SOCKS5 proxy)
+
+A local forward leads to one address. With `forward_type: dynamic`, sshgut is a SOCKS5 proxy instead, like `ssh -D`: every client says which address it wants, and the SSH server connects to it. This is how to browse websites through the SSH server. There is no `remote` section:
+
+```yaml
+---
+version: "3"
+configs:
+  - name: proxy
+    local:
+      host: 127.0.0.1
+      port: 1080
+    ssh:
+      forward_type: dynamic
+      host: 198.51.100.20
+      port: 22
+      user: user1
+      auth:
+        method: key
+        key:
+          path: /home/user/.ssh/id_ed25519
+```
+
+```bash
+curl -x socks5h://127.0.0.1:1080 https://example.com
+```
+
+- **Browsers.** Set `127.0.0.1` port `1080` as the SOCKS5 proxy (in Firefox: "SOCKS Host", "SOCKS v5"), not as the HTTP or HTTPS proxy. A client that speaks another protocol is disconnected, and sshgut logs `not a SOCKS5 client`.
+- **Host names.** A client can send the host name to the proxy, and the SSH server then looks it up, or look it up itself and send the address. Names that only the SSH server's network knows need the first, and it also keeps the DNS queries inside the tunnel. In curl that is `socks5h://` (not `socks5://`), in Firefox "Proxy DNS when using SOCKS v5".
+- **Access.** The proxy has no authentication. Whoever can connect to its port reaches everything the SSH server can, including services on the server's own `127.0.0.1`, so keep `local.host` on `127.0.0.1`; the other users of the machine can still use it. sshgut logs a warning if `local.host` is not a loopback address. The server can limit the destinations with `PermitOpen` in `sshd_config`, and must not forbid forwarding (`AllowTcpForwarding`).
+- **Limits.** Only TCP connections (the SOCKS5 command CONNECT) are supported: no UDP, so no HTTP/3, and no SOCKS4.
+- **Unreachable addresses.** If the SSH server can not connect to an address, that client's connection fails, and the address is logged. The other connections go on.
+- **Slow DNS.** OpenSSH looks up host names one after another, and everything else in the same SSH connection waits meanwhile (with `ssh -D` too). A name whose DNS servers do not answer can therefore stall all clients for some seconds. While a client waits for its connection, sshgut gives the server 60 seconds instead of 15 to answer a keepalive; if the lookups take even longer, the SSH connection is closed with all client connections in it, and made again.
 
 ### Connecting through a jump host
 
@@ -138,7 +172,7 @@ configs:
 - **Selecting tunnels.** Run both tunnels, normally in the same sshgut process. Separate processes on the same machine work too, but separate containers do not, since each has its own `127.0.0.1`. With `--run-custom-names`, name both, for example `--run-custom-names=jump,db`.
 - **The hop's port.** Keep it on `127.0.0.1`, in Docker too (only the inner tunnel's own port needs `0.0.0.0` there): only the inner tunnel uses it. Like any local forward, it is open to the other users of the machine. Through it they reach the target server's SSH port without the jump host's credentials (the hop logs in for them), but they still have to log in to the target server.
 - **Failures.** If the jump host can not be reached, rejects the login or refuses to forward to the target server, the inner tunnel's attempts fail at the handshake (for example with `connection reset by peer`). The cause is logged under the hop's name (`"name":"jump"`). The inner tunnel tries again as after any failed attempt: a persistent one after its pause, an on-demand one when a client connects after its pause. While the hop waits for its own pause, it refuses these attempts at once, so they do not cause logins on the jump host. The inner tunnel's 15-second attempt timeout includes the hop's login on the jump host. If a persistent inner tunnel tries before the hop listens, at startup, it tries again after about a second.
-- **Variations.** The inner tunnel can also be a remote forward (`forward_type: remote`); the port then opens on the target server. For more jump hosts, chain more tunnels the same way: each one connects through the local port of the previous one.
+- **Variations.** The inner tunnel can also be a remote forward (`forward_type: remote`); the port then opens on the target server. Or it can be a dynamic one (`forward_type: dynamic`), to connect to any address from the target server. For more jump hosts, chain more tunnels the same way: each one connects through the local port of the previous one.
 
 ### Post-quantum key exchange
 
@@ -184,6 +218,7 @@ The configuration is checked at startup, and sshgut refuses to start if it finds
 - an empty or unsupported `ssh.auth.method`, `ssh.forward_type` or `ssh.connection_type`, or `connection_type: on-demand` with `forward_type: remote`;
 - an empty `name`, a `name` with commas or leading/trailing spaces, a `name` used by more than one tunnel, or an empty `ssh.host` or `ssh.user`;
 - a `local.port`, `remote.port` or `ssh.port` outside 1-65535;
+- a `remote` section with `forward_type: dynamic`;
 - `key` or `key-encrypted` without `ssh.auth.key.path`;
 - more than one of `ssh.known_hosts`, `ssh.host_keys` and `ssh.insecure_ignore_host_key`, a `host_keys` entry that is not a public key (or is a certificate), or a known_hosts file that is missing or has no key for the server;
 - an unknown name in `ssh.key_exchanges`, `ssh.ciphers` or `ssh.macs`;
@@ -255,7 +290,7 @@ An address without a host, such as `:9090`, listens on `127.0.0.1` only. To expo
 | `sshgut_tunnel_restarts_total` | Counter | Total SSH connection attempts |
 
 ### Docker
-Add the configuration file and the known_hosts file to the container. Inside the container, a local forward must listen on `0.0.0.0` (`local.host: 0.0.0.0`) for the published port to reach it; publish it on the host's `127.0.0.1` as below to keep it private to the host.
+Add the configuration file and the known_hosts file to the container. Inside the container, a local or dynamic forward must listen on `0.0.0.0` (`local.host: 0.0.0.0`) for the published port to reach it; publish it on the host's `127.0.0.1` as below to keep it private to the host.
 
 ```bash
 $ docker run -it \

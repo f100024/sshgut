@@ -9,10 +9,14 @@ configs:
       host: 192.0.2.10 # Remote host for the mapping to the local host
       port: 5432 # Remote port for the mapping to the local host
     ssh:
-      # Forward type. Allowed values local | remote, default: local.
+      # Forward type. Allowed values, default: local.
+      #   local: listen on local.host:local.port, connect to remote.host:remote.port from the SSH server;
+      #   remote: listen on remote.host:remote.port on the SSH server, connect to local.host:local.port;
+      #   dynamic: a SOCKS5 proxy on local.host:local.port, to reach any address from the SSH server
+      #     (remove the "remote" section above).
       forward_type: local
-      # When a local forward holds its SSH connection. Allowed values:
-      #   on-demand (default): connect when the first client connects, disconnect 10 seconds after the last one leaves;
+      # When a local or dynamic forward holds its SSH connection. Allowed values:
+      #   on-demand (default): connect when the first client connects (dynamic: when it asks for an address), disconnect 10 seconds after the last one leaves;
       #   persistent: keep the connection up all the time and reconnect when it drops.
       # Remote forwards are always persistent.
       connection_type: on-demand
