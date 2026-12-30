@@ -740,6 +740,9 @@ func startStallServer(t *testing.T) (string, <-chan struct{}) {
 // ---------------------------------------------------------------------------------------------
 // SSH test server
 
+// slowName is a host name whose lookup on the server fails after sshServer.lookupDelay.
+const slowName = "slow.invalid"
+
 type sshServer struct {
 	t            *testing.T
 	listener     net.Listener
@@ -748,7 +751,13 @@ type sshServer struct {
 	clientKey    ssh.Signer      // a key the server accepts for testUser
 
 	denyForward atomic.Bool  // refuse tcpip-forward requests
+	denyDirect  atomic.Bool  // refuse direct-tcpip channels, as with AllowTcpForwarding no
 	authDelay   atomic.Int64 // how long a password check takes, in nanoseconds
+	lookupDelay atomic.Int64 // how long looking up slowName takes, in nanoseconds
+
+	// lookup is held while a name is looked up: like OpenSSH, the server then neither looks up
+	// another one nor answers keepalives.
+	lookup sync.Mutex
 
 	accepted     atomic.Int32 // TCP connections accepted
 	closed       atomic.Int32 // TCP connections ended
@@ -939,6 +948,8 @@ func (s *sshServer) handleRequests(conn *ssh.ServerConn, reqs <-chan *ssh.Reques
 		switch req.Type {
 		case "keepalive@openssh.com":
 			s.bump(&s.keepalives)
+			s.lookup.Lock()
+			s.lookup.Unlock() // only waits for a lookup in progress
 			// OpenSSH answers with a failure (it does not know the request); any answer counts.
 			_ = req.Reply(false, nil)
 		case "tcpip-forward":
@@ -1032,6 +1043,17 @@ func (s *sshServer) handleDirect(nch ssh.NewChannel, owned *closers) {
 	var m tcpipPayload
 	if err := ssh.Unmarshal(nch.ExtraData(), &m); err != nil {
 		_ = nch.Reject(ssh.ConnectionFailed, "bad direct-tcpip payload")
+		return
+	}
+	if s.denyDirect.Load() {
+		_ = nch.Reject(ssh.Prohibited, "open failed")
+		return
+	}
+	if m.Addr == slowName {
+		s.lookup.Lock()
+		time.Sleep(time.Duration(s.lookupDelay.Load()))
+		s.lookup.Unlock()
+		_ = nch.Reject(ssh.ConnectionFailed, "Temporary failure in name resolution")
 		return
 	}
 	target, err := net.DialTimeout("tcp", net.JoinHostPort(m.Addr, strconv.Itoa(int(m.Port))), waitTimeout)

@@ -1,15 +1,19 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/crypto/ssh"
@@ -185,6 +189,16 @@ func TestValidate(t *testing.T) {
 		{name: "local forward", modify: func(i *ItemConfig) { i.SSH.ForwardType = "local" }},
 		{name: "on-demand", modify: func(i *ItemConfig) { i.SSH.ConnectionType = "on-demand" }},
 		{name: "persistent", modify: func(i *ItemConfig) { i.SSH.ConnectionType = "persistent" }},
+		{name: "dynamic forward", modify: func(i *ItemConfig) { i.SSH.ForwardType, i.Remote = "dynamic", Remote{} }},
+		{name: "dynamic forward, on-demand", modify: func(i *ItemConfig) {
+			i.SSH.ForwardType, i.SSH.ConnectionType, i.Remote = "dynamic", "on-demand", Remote{}
+		}},
+		{name: "dynamic forward, persistent", modify: func(i *ItemConfig) {
+			i.SSH.ForwardType, i.SSH.ConnectionType, i.Remote = "dynamic", "persistent", Remote{}
+		}},
+		{name: "dynamic forward with remote.port", modify: func(i *ItemConfig) { i.SSH.ForwardType, i.Remote = "dynamic", Remote{Port: 80} }, wantErr: "remote can not be set with forward_type dynamic"},
+		{name: "dynamic forward with remote.host", modify: func(i *ItemConfig) { i.SSH.ForwardType, i.Remote = "dynamic", Remote{Host: "*"} }, wantErr: "remote can not be set with forward_type dynamic"},
+		{name: "local forward without remote", modify: func(i *ItemConfig) { i.Remote = Remote{} }, wantErr: "remote.port must be between 1 and 65535"},
 		{name: "key with path", modify: func(i *ItemConfig) { i.SSH.Auth = Auth{Method: "key", Key: Key{Path: "/k"}} }},
 		{name: "known_hosts", modify: func(i *ItemConfig) { i.SSH.KnownHosts = "/etc/ssh/ssh_known_hosts" }},
 		{name: "host_keys", modify: func(i *ItemConfig) { i.SSH.HostKeys = []string{testHostKey} }},
@@ -199,7 +213,7 @@ func TestValidate(t *testing.T) {
 		{name: "encrypted key without path", modify: func(i *ItemConfig) { i.SSH.Auth = Auth{Method: "key-encrypted"} }, wantErr: "ssh.auth.key.path is required"},
 		{name: "typo forward type", modify: func(i *ItemConfig) { i.SSH.ForwardType = "remtoe" }, wantErr: `ssh.forward_type "remtoe" is not supported`},
 		{name: "typo connection type", modify: func(i *ItemConfig) { i.SSH.ConnectionType = "ondemand" }, wantErr: `ssh.connection_type "ondemand" is not supported`},
-		{name: "remote on-demand", modify: func(i *ItemConfig) { i.SSH.ForwardType, i.SSH.ConnectionType = "remote", "on-demand" }, wantErr: "only supported with forward_type local"},
+		{name: "remote on-demand", modify: func(i *ItemConfig) { i.SSH.ForwardType, i.SSH.ConnectionType = "remote", "on-demand" }, wantErr: "only supported with forward_type local or dynamic"},
 		{name: "insecure and host_keys", modify: func(i *ItemConfig) { i.SSH.InsecureIgnoreHostKey, i.SSH.HostKeys = true, []string{testHostKey} }, wantErr: "can not be combined"},
 		{name: "insecure and known_hosts", modify: func(i *ItemConfig) { i.SSH.InsecureIgnoreHostKey, i.SSH.KnownHosts = true, "kh" }, wantErr: "can not be combined"},
 		{name: "host_keys and known_hosts", modify: func(i *ItemConfig) { i.SSH.HostKeys, i.SSH.KnownHosts = []string{testHostKey}, "kh" }, wantErr: "either ssh.host_keys or ssh.known_hosts"},
@@ -287,12 +301,17 @@ func TestDocumentedExamples(t *testing.T) {
 	jump, okJump := items["jump"]
 	db, okDB := items["db"]
 	pq, okPQ := items["db_post_quantum"]
-	if !okJump || !okDB || !okPQ {
-		t.Fatalf("README examples jump, db and db_post_quantum not all found (got %d tunnels)", len(items))
+	proxy, okProxy := items["proxy"]
+	if !okJump || !okDB || !okPQ || !okProxy {
+		t.Fatalf("README examples jump, db, db_post_quantum and proxy not all found (got %d tunnels)", len(items))
 	}
 	if db.SSH.Host != jump.Local.Host || db.SSH.Port != jump.Local.Port || len(db.SSH.HostKeys) != 1 {
 		t.Errorf("jump host example: db connects to %s:%d with %d host keys, want the hop's %s:%d and 1 key",
 			db.SSH.Host, db.SSH.Port, len(db.SSH.HostKeys), jump.Local.Host, jump.Local.Port)
+	}
+
+	if proxy.SSH.ForwardType != "dynamic" || !isLoopbackHost(proxy.Local.Host) {
+		t.Errorf("proxy example: forward type %q on %q, want dynamic on a loopback address", proxy.SSH.ForwardType, proxy.Local.Host)
 	}
 
 	// The post-quantum example: its lists reach the SSH client unchanged.
@@ -657,6 +676,19 @@ func TestBuildTunnelDefaults(t *testing.T) {
 		t.Fatalf("defaults not applied: local %q, remote %q", item.Local.Host, item.Remote.Host)
 	}
 
+	// A dynamic forward has no remote address, so it must not get the default one.
+	item = validItem("a")
+	item.Local.Host, item.Remote, item.SSH.ForwardType = "", Remote{}, "dynamic"
+	if _, err := buildTunnel(&item, check); err != nil {
+		t.Fatal(err)
+	}
+	if item.Local.Host != defaultLocalHost || item.Remote != (Remote{}) {
+		t.Fatalf("dynamic: local %q, remote %+v", item.Local.Host, item.Remote)
+	}
+	if got, want := describe(&item), "SOCKS5 proxy through 192.0.2.10 available on 127.0.0.1:8080"; got != want {
+		t.Errorf("describe = %q, want %q", got, want)
+	}
+
 	for _, modify := range []func(*ItemConfig){
 		func(i *ItemConfig) { i.SSH.ConnectionType = "persistent" },
 		func(i *ItemConfig) { i.SSH.ConnectionType = "on-demand" },
@@ -667,5 +699,63 @@ func TestBuildTunnelDefaults(t *testing.T) {
 		if _, err := buildTunnel(&item, check); err != nil {
 			t.Fatalf("%+v: %v", item.SSH, err)
 		}
+	}
+}
+
+func TestIsLoopbackHost(t *testing.T) {
+	for host, want := range map[string]bool{
+		"": true, "localhost": true, "127.0.0.1": true, "127.0.0.2": true, "::1": true,
+		"0.0.0.0": false, "::": false, "192.0.2.10": false, "server.example": false,
+	} {
+		if got := isLoopbackHost(host); got != want {
+			t.Errorf("isLoopbackHost(%q) = %v, want %v", host, got, want)
+		}
+	}
+}
+
+// TestBuildTunnelDynamicSpeaksSOCKS runs the tunnel made from a configuration with forward_type
+// dynamic. The SOCKS greeting is answered before any SSH connection is made, so no server is needed.
+func TestBuildTunnelDynamicSpeaksSOCKS(t *testing.T) {
+	free, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := validItem("a")
+	item.Local.Port = free.Addr().(*net.TCPAddr).Port
+	item.Remote, item.SSH.ForwardType = Remote{}, "dynamic"
+	free.Close()
+	tun, err := buildTunnel(&item, hostKeyCheck{callback: ssh.InsecureIgnoreHostKey()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		_ = tun.Run(ctx)
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	addr := net.JoinHostPort(item.Local.Host, strconv.Itoa(item.Local.Port))
+	deadline := time.Now().Add(10 * time.Second)
+	conn, err := net.Dial("tcp", addr)
+	for err != nil && time.Now().Before(deadline) { // until the tunnel listens
+		time.Sleep(10 * time.Millisecond)
+		conn, err = net.Dial("tcp", addr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(deadline)
+	if _, err := conn.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	answer := make([]byte, 2)
+	if _, err := io.ReadFull(conn, answer); err != nil || answer[0] != 5 || answer[1] != 0 {
+		t.Fatalf("answer % x, error %v, want 05 00", answer, err)
 	}
 }
